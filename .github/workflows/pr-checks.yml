@@ -1,0 +1,42 @@
+# Checks for a pull request: lint and tests, image build, vulnerability scan. Nothing is pushed.
+# Lint and tests live in the app's Dockerfile, in a stage named "test", so this works for any
+# language and runs the same on a laptop: docker build --target test .
+name: pr-checks
+on:
+  workflow_call:
+
+permissions: {}
+
+concurrency:
+  group: pr-checks-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    # public repos on GitHub's machines, private repos on mine
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","optplx"]') || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint and tests
+        run: |
+          grep -qiE '^FROM .+ AS test *$' Dockerfile || { echo '::error::Dockerfile needs a stage named "test" with the lint and test commands'; exit 1; }
+          docker build --pull --progress=plain --target test .
+
+      - name: Build the image
+        run: docker build --provenance=false -t app:pr .
+
+      - name: Scan (fixable CRITICAL fails, HIGH is only reported)
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin" && cd "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 3 -o trivy.tgz https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tgz" | sha256sum -c -
+          tar xzf trivy.tgz trivy
+          ./trivy image --quiet --scanners vuln --ignore-unfixed --severity HIGH,CRITICAL --format json -o scan.json app:pr
+          jq -r '[.Results[]?.Vulnerabilities[]?]|"\(map(select(.Severity=="CRITICAL"))|length) critical, \(map(select(.Severity=="HIGH"))|length) high (with a fix available)", (.[]|"- \(.Severity) \(.VulnerabilityID) \(.PkgName) \(.InstalledVersion) -> \(.FixedVersion)")' scan.json | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -e '[.Results[]?.Vulnerabilities[]?|select(.Severity=="CRITICAL")]|length==0' scan.json >/dev/null

@@ -4,6 +4,7 @@ Reusable GitHub Actions workflows shared by my apps. No secrets live here.
 
 | Workflow | What it does | Inputs |
 |---|---|---|
+| `pr-checks.yml` | the Dockerfile's `test` stage (lint, tests), image build, scan | none |
 | `release.yml` | build, scan, push to GHCR, sign, open a deploy PR | `app` |
 
 Pin to `@v1`. `v1` moves with compatible changes; `v1.x.y` tags never move.
