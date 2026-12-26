@@ -26,10 +26,17 @@ jobs:
       - name: Lint and tests
         run: |
           grep -qiE '^FROM .+ AS test *$' Dockerfile || { echo '::error::Dockerfile needs a stage named "test" with the lint and test commands'; exit 1; }
-          docker build --pull --progress=plain --target test .
+          # my runner has no docker, only a build service
+          [ -z "$BUILDKIT_HOST" ] || docker buildx create --use --driver remote "$BUILDKIT_HOST"
+          docker buildx build --pull --progress=plain --target test .
 
       - name: Build the image
-        run: docker build --provenance=false -t app:pr .
+        run: |
+          if [ -n "$BUILDKIT_HOST" ]; then
+            docker buildx build --provenance=false -o "type=docker,dest=$RUNNER_TEMP/app.tar" .
+          else
+            docker build --provenance=false -t app:pr . && docker save app:pr -o "$RUNNER_TEMP/app.tar"
+          fi
 
       - name: Scan (fixable CRITICAL fails, HIGH is only reported)
         run: |
@@ -37,6 +44,6 @@ jobs:
           curl -fsSL --retry 3 -o trivy.tgz https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
           echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tgz" | sha256sum -c -
           tar xzf trivy.tgz trivy
-          ./trivy image --quiet --scanners vuln --ignore-unfixed --severity HIGH,CRITICAL --format json -o scan.json app:pr
+          ./trivy image --quiet --scanners vuln --ignore-unfixed --severity HIGH,CRITICAL --format json -o scan.json --input ../app.tar
           jq -r '[.Results[]?.Vulnerabilities[]?]|"\(map(select(.Severity=="CRITICAL"))|length) critical, \(map(select(.Severity=="HIGH"))|length) high (with a fix available)", (.[]|"- \(.Severity) \(.VulnerabilityID) \(.PkgName) \(.InstalledVersion) -> \(.FixedVersion)")' scan.json | tee -a "$GITHUB_STEP_SUMMARY"
           jq -e '[.Results[]?.Vulnerabilities[]?|select(.Severity=="CRITICAL")]|length==0' scan.json >/dev/null
