@@ -87,7 +87,7 @@ jobs:
           PR: ${{ github.event.number }}
         run: |
           case $STATE in
-            success) text="Preview: https://$NAME.chiragrai.de (${SHA::7})"$'\n\n'"Public, so use fake data only. Removed when the label or PR goes, or after 48 h without an update." ;;
+            success) text="Preview: https://$NAME.chiragrai.de (${SHA::7})" ;;
             *) text=${REFUSED:-"Preview of ${SHA::7} failed to start: [log]($RUN)"} ;;
           esac
           api() { printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -fsS --retry 3 -K - "$@"; }
