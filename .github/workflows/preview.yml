@@ -70,6 +70,8 @@ jobs:
         if: ${{ !env.REFUSED }}
         run: |
           export DOCKER_HOST=$PREVIEW_DOCKER_HOST IMAGE=$NAME
+          # the hourly cleanup would delete an image that isn't running yet
+          exec 9</preview; flock -s -w 120 9
           docker load -q -i "$RUNNER_TEMP/app.tar"
           docker compose -p "$NAME" -f compose.preview.yml up -d --remove-orphans --wait --wait-timeout 120 ||
             { docker compose -p "$NAME" -f compose.preview.yml logs --tail 50; exit 1; }
