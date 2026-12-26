@@ -114,7 +114,7 @@ jobs:
           Image: \`$IMAGE@$DIGEST\`
           Scan: $SCAN
 
-          Deploy with \`approve $APP\`. Merging here does nothing: production needs my signature."
+          Deploy with \`approve $APP\`. Do not merge here: production refuses commits without my signature, and later deploys would be blocked too."
           n=$(gh pr list -R "$DEPLOY" --head "$BRANCH" --state open --json number -q '.[0].number // empty')
           if [ -n "$n" ]; then gh pr edit "$n" -R "$DEPLOY" --title "$title" --body "$body"
           else gh pr create -R "$DEPLOY" --base main --head "$BRANCH" --title "$title" --body "$body"; fi
