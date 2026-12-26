@@ -1,0 +1,92 @@
+# Runs a throwaway copy of a pull request while it has the label "preview", at
+# https://<app>-pr-<number>.preview.homelab.chiragrai.de (home network and admin VPN only).
+# Always on my runner. Needs compose.preview.yml and .env.preview in the app, with fake data only.
+name: preview
+on:
+  workflow_call:
+    inputs:
+      app:
+        required: true
+        type: string
+
+permissions: {}
+
+env:
+  NAME: ${{ inputs.app }}-pr-${{ github.event.number }}
+
+jobs:
+  up:
+    if: >-
+      github.event.action == 'labeled' && github.event.label.name == 'preview' ||
+      contains(fromJSON('["opened","synchronize","reopened"]'), github.event.action) && contains(github.event.pull_request.labels.*.name, 'preview')
+    runs-on: [self-hosted, optplx]
+    # per job, not per workflow: a run that has nothing to do must not cancel a waiting cleanup
+    concurrency: { group: "preview-${{ github.repository }}-${{ github.event.number }}" }
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write # the comment with the address
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the name and free slots
+        run: |
+          export DOCKER_HOST=$PREVIEW_DOCKER_HOST
+          [[ $NAME =~ ^[a-z0-9][a-z0-9-]*$ ]]
+          others=$(docker ps -a --format '{{.Label "com.docker.compose.project"}}' | grep -E -- '-pr-[0-9]+$' | sort -u | grep -vxF "$NAME" || true)
+          if [ "$(grep -c . <<<"$others")" -ge 2 ]; then
+            echo "FULL=Not started: 2 previews are already running (${others//$'\n'/, }). Remove the label from one, then add it here again." >> "$GITHUB_ENV"
+          fi
+
+      - name: Build
+        if: ${{ !env.FULL }}
+        run: |
+          docker buildx create --use --driver remote "$BUILDKIT_HOST"
+          docker buildx build --provenance=false --build-arg VERSION="pr-${{ github.event.number }}" -t "$NAME" -o "type=docker,dest=$RUNNER_TEMP/app.tar" .
+
+      - name: Start
+        id: start
+        if: ${{ !env.FULL }}
+        run: |
+          export DOCKER_HOST=$PREVIEW_DOCKER_HOST IMAGE=$NAME
+          docker load -q -i "$RUNNER_TEMP/app.tar"
+          docker compose -p "$NAME" -f compose.preview.yml up -d --remove-orphans --wait --wait-timeout 120 ||
+            { docker compose -p "$NAME" -f compose.preview.yml logs --tail 50; exit 1; }
+
+      - name: Comment on the PR
+        if: ${{ !cancelled() }}
+        env:
+          TOKEN: ${{ github.token }}
+          STATE: ${{ steps.start.outcome }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          API: ${{ github.api_url }}/repos/${{ github.repository }}/issues
+          PR: ${{ github.event.number }}
+        run: |
+          case $STATE in
+            success) text="Preview: https://$NAME.preview.homelab.chiragrai.de (${SHA::7})"$'\n\n'"Works at home and on the admin VPN. Removed when the label or PR goes, or after 48 h without an update." ;;
+            *) text=${FULL:-"Preview of ${SHA::7} failed to start: [log]($RUN)"} ;;
+          esac
+          api() { printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -fsS --retry 3 -K - "$@"; }
+          # one comment per PR, updated in place
+          old=$(api "$API/$PR/comments?per_page=100" | jq -r '[.[]|select(.body|startswith("<!-- preview -->"))][0].id // empty')
+          body=$(jq -n --arg b "<!-- preview -->"$'\n'"$text" '{body:$b}')
+          if [ -n "$old" ]; then api -X PATCH -d "$body" -o /dev/null "$API/comments/$old"; else api -X POST -d "$body" -o /dev/null "$API/$PR/comments"; fi
+          echo "$text" >> "$GITHUB_STEP_SUMMARY"
+          [ -z "$FULL" ]
+
+  down:
+    if: >-
+      github.event.action == 'unlabeled' && github.event.label.name == 'preview' ||
+      github.event.action == 'closed' && contains(github.event.pull_request.labels.*.name, 'preview')
+    runs-on: [self-hosted, optplx]
+    concurrency: { group: "preview-${{ github.repository }}-${{ github.event.number }}" }
+    timeout-minutes: 5
+    steps:
+      - name: Remove the preview
+        run: |
+          export DOCKER_HOST=$PREVIEW_DOCKER_HOST
+          docker compose -p "$NAME" down -v --remove-orphans
+          docker image rm "$NAME" 2>/dev/null || true
