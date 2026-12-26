@@ -1,5 +1,5 @@
 # Runs a throwaway copy of a pull request while it has the label "preview", at
-# https://<app>-pr-<number>.preview.homelab.chiragrai.de (home network and admin VPN only).
+# https://<app>-pr-<number>.chiragrai.de. Public: use fake data only.
 # Always on my runner. Needs compose.preview.yml and .env.preview in the app, with fake data only.
 name: preview
 on:
@@ -87,7 +87,7 @@ jobs:
           PR: ${{ github.event.number }}
         run: |
           case $STATE in
-            success) text="Preview: https://$NAME.preview.homelab.chiragrai.de (${SHA::7})"$'\n\n'"Works at home and on the admin VPN. Removed when the label or PR goes, or after 48 h without an update." ;;
+            success) text="Preview: https://$NAME.chiragrai.de (${SHA::7})"$'\n\n'"Public, so use fake data only. Removed when the label or PR goes, or after 48 h without an update." ;;
             *) text=${REFUSED:-"Preview of ${SHA::7} failed to start: [log]($RUN)"} ;;
           esac
           api() { printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -fsS --retry 3 -K - "$@"; }
@@ -105,9 +105,22 @@ jobs:
     runs-on: [self-hosted, optplx]
     concurrency: { group: "preview-${{ github.repository }}-${{ github.event.number }}" }
     timeout-minutes: 5
+    permissions:
+      pull-requests: write # to update the comment
     steps:
       - name: Remove the preview
         run: |
           export DOCKER_HOST=$PREVIEW_DOCKER_HOST
           docker compose -p "$NAME" down -v --remove-orphans
           docker image rm "$NAME" 2>/dev/null || true
+
+      - name: Update the comment
+        env:
+          TOKEN: ${{ github.token }}
+          API: ${{ github.api_url }}/repos/${{ github.repository }}/issues
+          PR: ${{ github.event.number }}
+        run: |
+          api() { printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -fsS --retry 3 -K - "$@"; }
+          old=$(api "$API/$PR/comments?per_page=100" | jq -r '[.[]|select(.body|startswith("<!-- preview -->"))][0].id // empty')
+          [ -n "$old" ] || exit 0
+          jq -n '{body:"<!-- preview -->\nPreview removed. Add the label `preview` to start it again."}' | api -X PATCH -d @- -o /dev/null "$API/comments/$old"
