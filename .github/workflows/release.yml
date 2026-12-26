@@ -1,0 +1,120 @@
+# Build, scan, push and sign an app image, then ask for a deploy with a PR in homelab-deploy.
+# It can only ask: production ignores every commit that isn't signed by me.
+name: release
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: folder name under apps/ in homelab-deploy, also <app>.chiragrai.de
+        required: true
+        type: string
+
+# The caller needs an environment "release" (main only) with COSIGN_KEY and DEPLOY_REPO_TOKEN.
+permissions: {}
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # attestation
+      attestations: write
+    env:
+      APP: ${{ inputs.app }}
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the app name
+        run: '[[ $APP =~ ^[a-z0-9][a-z0-9-]*$ ]]'
+
+      - name: Install trivy and cosign
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin" && cd "$RUNNER_TEMP/bin"
+          get() { curl -fsSL --retry 3 -o "$1" "https://github.com/$2"; echo "$3  $1" | sha256sum -c -; }
+          get cosign sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64 51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe
+          get trivy.tgz aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+          tar xzf trivy.tgz trivy && chmod +x cosign trivy
+          echo "$PWD" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: |
+          docker build --pull --provenance=false \
+            --build-arg VERSION="${GITHUB_SHA::7}" \
+            --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            -t "$IMAGE:$GITHUB_SHA" .
+
+      - name: Scan (fixable CRITICAL blocks the release, HIGH is only reported)
+        run: |
+          trivy image --quiet --scanners vuln --ignore-unfixed --severity HIGH,CRITICAL --format json -o scan.json "$IMAGE:$GITHUB_SHA"
+          n() { jq --arg s "$1" '[.Results[]?.Vulnerabilities[]?|select(.Severity==$s)]|length' scan.json; }
+          echo "SCAN=$(n CRITICAL) critical, $(n HIGH) high (with a fix available)" | tee -a "$GITHUB_ENV" "$GITHUB_STEP_SUMMARY"
+          jq -r '.Results[]?.Vulnerabilities[]?|"- \(.Severity) \(.VulnerabilityID) \(.PkgName) \(.InstalledVersion) -> \(.FixedVersion)"' scan.json | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$(n CRITICAL)" = 0 ]
+
+      - name: Push
+        id: push
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push -q "$IMAGE:$GITHUB_SHA"
+          ref=$(docker inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:$GITHUB_SHA" | grep "^$IMAGE@sha256:" | head -1)
+          [ -n "$ref" ]
+          echo "digest=${ref#*@}" >> "$GITHUB_OUTPUT"
+          echo "$ref" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Sign
+        env:
+          COSIGN_KEY: ${{ secrets.COSIGN_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          REF: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+        # no public log: it would publish the names of private repos
+        run: cosign sign --yes --key env://COSIGN_KEY --use-signing-config=false --tlog-upload=false "$REF"
+
+      - name: Attest where it was built (public repos)
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+
+      - name: Ask for a deploy
+        env:
+          GH_TOKEN: ${{ secrets.DEPLOY_REPO_TOKEN }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          DEPLOY: ${{ github.repository_owner }}/homelab-deploy
+          BRANCH: bump/${{ inputs.app }}
+        run: |
+          gh auth setup-git
+          git clone -q --depth 1 "https://github.com/$DEPLOY.git" "$RUNNER_TEMP/deploy" && cd "$RUNNER_TEMP/deploy"
+          f=apps/$APP/compose.yml
+          if ! grep -qE "image: +$IMAGE@sha256:" "$f" 2>/dev/null; then
+            echo "::warning::$f doesn't use this image yet. Add it with $IMAGE@$DIGEST"
+            exit 0
+          fi
+          sed -i -E "s#(image: +$IMAGE@)sha256:[0-9a-f]{64}#\1$DIGEST#" "$f"
+          if git diff --quiet; then echo "already at this digest"; exit 0; fi
+          git checkout -q -b "$BRANCH"
+          git -c user.name=release-bot -c user.email=release-bot@users.noreply.github.com commit -qam "$APP: ${GITHUB_SHA::7}"
+          # one branch per app: a newer release replaces an unapproved older one
+          git push -q -f origin "$BRANCH"
+          title="$APP: deploy ${GITHUB_SHA::7}"
+          body="Commit: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA
+          Image: \`$IMAGE@$DIGEST\`
+          Scan: $SCAN
+
+          Deploy with \`approve $APP\`. Merging here does nothing: production needs my signature."
+          n=$(gh pr list -R "$DEPLOY" --head "$BRANCH" --state open --json number -q '.[0].number // empty')
+          if [ -n "$n" ]; then gh pr edit "$n" -R "$DEPLOY" --title "$title" --body "$body"
+          else gh pr create -R "$DEPLOY" --base main --head "$BRANCH" --title "$title" --body "$body"; fi
