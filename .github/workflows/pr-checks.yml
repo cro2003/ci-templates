@@ -41,9 +41,12 @@ jobs:
       - name: Scan (fixable CRITICAL fails, HIGH is only reported)
         run: |
           mkdir -p "$RUNNER_TEMP/bin" && cd "$RUNNER_TEMP/bin"
+          # my runner already has it
+          command -v trivy >/dev/null || {
           curl -fsSL --retry 3 -o trivy.tgz https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
           echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tgz" | sha256sum -c -
-          tar xzf trivy.tgz trivy
-          ./trivy image --quiet --scanners vuln --ignore-unfixed --severity HIGH,CRITICAL --format json -o scan.json --input ../app.tar
+          tar xzf trivy.tgz trivy && PATH=$PWD:$PATH
+          }
+          trivy image --quiet --scanners vuln --ignore-unfixed --severity HIGH,CRITICAL --format json -o scan.json --input ../app.tar
           jq -r '[.Results[]?.Vulnerabilities[]?]|"\(map(select(.Severity=="CRITICAL"))|length) critical, \(map(select(.Severity=="HIGH"))|length) high (with a fix available)", (.[]|"- \(.Severity) \(.VulnerabilityID) \(.PkgName) \(.InstalledVersion) -> \(.FixedVersion)")' scan.json | tee -a "$GITHUB_STEP_SUMMARY"
           jq -e '[.Results[]?.Vulnerabilities[]?|select(.Severity=="CRITICAL")]|length==0' scan.json >/dev/null
