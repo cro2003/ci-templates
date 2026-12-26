@@ -1,5 +1,5 @@
 # Runs a throwaway copy of a pull request while it has the label "preview", at
-# https://<app>-pr-<number>.chiragrai.de. Public: use fake data only.
+# https://<app>-pr-<number>.preview.chiragrai.de. Public: use fake data only.
 # Always on my runner. Needs compose.preview.yml and .env.preview in the app, with fake data only.
 name: preview
 on:
@@ -87,14 +87,12 @@ jobs:
           PR: ${{ github.event.number }}
         run: |
           case $STATE in
-            success) text="Preview: https://$NAME.chiragrai.de (${SHA::7})" ;;
+            success) text="Preview: https://$NAME.preview.chiragrai.de (${SHA::7})" ;;
             *) text=${REFUSED:-"Preview of ${SHA::7} failed to start: [log]($RUN)"} ;;
           esac
           api() { printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -fsS --retry 3 -K - "$@"; }
-          # one comment per PR, updated in place
-          old=$(api "$API/$PR/comments?per_page=100" | jq -r '[.[]|select(.body|startswith("<!-- preview -->"))][0].id // empty')
-          body=$(jq -n --arg b "<!-- preview -->"$'\n'"$text" '{body:$b}')
-          if [ -n "$old" ]; then api -X PATCH -d "$body" -o /dev/null "$API/comments/$old"; else api -X POST -d "$body" -o /dev/null "$API/$PR/comments"; fi
+          # a new comment per deploy; removing the preview updates the latest one
+          api -d "$(jq -n --arg b "<!-- preview -->"$'\n'"$text" '{body:$b}')" -o /dev/null "$API/$PR/comments"
           echo "$text" >> "$GITHUB_STEP_SUMMARY"
           [ -z "$REFUSED" ]
 
@@ -121,7 +119,8 @@ jobs:
           PR: ${{ github.event.number }}
         run: |
           api() { printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -fsS --retry 3 -K - "$@"; }
-          old=$(api "$API/$PR/comments?per_page=100" | jq -r '[.[]|select(.body|startswith("<!-- preview -->"))][0].id // empty')
+          # ponytail: looks at the PR's first 100 comments only
+          old=$(api "$API/$PR/comments?per_page=100" | jq -r '[.[]|select(.body|startswith("<!-- preview -->"))][-1].id // empty')
           [ -n "$old" ] || exit 0
           body=$(jq -n '{body:"<!-- preview -->\nPreview removed. Add the label `preview` to start it again."}')
           api -X PATCH -d "$body" -o /dev/null "$API/comments/$old"
