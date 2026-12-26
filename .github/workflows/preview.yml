@@ -123,4 +123,5 @@ jobs:
           api() { printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -fsS --retry 3 -K - "$@"; }
           old=$(api "$API/$PR/comments?per_page=100" | jq -r '[.[]|select(.body|startswith("<!-- preview -->"))][0].id // empty')
           [ -n "$old" ] || exit 0
-          jq -n '{body:"<!-- preview -->\nPreview removed. Add the label `preview` to start it again."}' | api -X PATCH -d @- -o /dev/null "$API/comments/$old"
+          body=$(jq -n '{body:"<!-- preview -->\nPreview removed. Add the label `preview` to start it again."}')
+          api -X PATCH -d "$body" -o /dev/null "$API/comments/$old"
