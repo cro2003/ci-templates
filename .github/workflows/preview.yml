@@ -8,6 +8,10 @@ on:
       app:
         required: true
         type: string
+    secrets:
+      PREVIEW_ENV:
+        description: extra KEY=value lines, written to .env.preview.secret. For low-limit test keys, never production ones
+        required: false
 
 permissions: {}
 
@@ -68,7 +72,14 @@ jobs:
       - name: Start
         id: start
         if: ${{ !env.REFUSED }}
+        env:
+          PREVIEW_ENV: ${{ secrets.PREVIEW_ENV }}
         run: |
+          # GitHub hides the secret only as a whole, so hide each value too
+          sed -nE 's/^[^#=]+=(.{6,})$/::add-mask::\1/p' <<<"${PREVIEW_ENV//$'\r'/}"
+          trap 'rm -f .env.preview.secret' EXIT
+          (umask 077; printf '%s\n' "${PREVIEW_ENV//$'\r'/}" > .env.preview.secret)
+          unset PREVIEW_ENV
           export DOCKER_HOST=$PREVIEW_DOCKER_HOST IMAGE=$NAME
           # the hourly cleanup would delete an image that isn't running yet
           exec 9</preview; flock -s -w 120 9
